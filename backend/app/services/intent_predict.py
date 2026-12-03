@@ -8,6 +8,12 @@ from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.training_provenance import (
+    EVIDENCE_PENDING,
+    QUAL_PENDING_EVIDENCE,
+    is_trainable_label,
+    label_source,
+)
 
 
 def _tokenize(text: str) -> Counter:
@@ -53,7 +59,7 @@ class IntentPredictService(BaseModuleService):
     ENTITY = "预测结果"
     OPERATION_TERM = "确认预测"
     ACTION_HOLD = None
-    LIST_FIELDS = ["原始咨询", "预测分类", "置信度分数", "预测时间", "登记编号", "负责人", "生效版本", "备注说明"]
+    LIST_FIELDS = ["原始咨询", "预测分类", "置信度分数", "预测时间", "参考样本", "参考样本来源", "参考样本编号", "登记编号", "负责人", "生效版本", "备注说明"]
     REQUIRED_FIELDS = ["原始咨询", "预测分类", "置信度分数"]
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"确认预测": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
@@ -63,7 +69,10 @@ class IntentPredictService(BaseModuleService):
         """对咨询文本执行 TF-IDF 意图分类，返回预测分类、置信度分数、参考样本。"""
         text = text.strip()
         if len(text) < 2:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {
+                "预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                "参考样本来源": None, "参考样本编号": None, "待补证样本": [],
+            }
 
         # 收集所有已确认的意图类别及其关键词
         categories = [
@@ -71,7 +80,10 @@ class IntentPredictService(BaseModuleService):
             if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
         ]
         if not categories:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {
+                "预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                "参考样本来源": None, "参考样本编号": None, "待补证样本": [],
+            }
 
         # 收集已确认关键词库
         keywords = [
@@ -95,35 +107,49 @@ class IntentPredictService(BaseModuleService):
             if cat_name in cat_keywords:
                 cat_keywords[cat_name].append(kw.get("关键词", ""))
 
-        # 构建训练样本：每个类别的关键词作为文档
-        examples: list[tuple[str, str]] = []
+        # 构建训练样本：每个类别的关键词作为文档。
+        # 每条样本携带来源标记，便于复核重新预测时核对究竟采用了哪类证据。
+        examples: list[tuple[str, str, str, str]] = []
         for cat_name, kw_list in cat_keywords.items():
             for kw_text in kw_list:
                 if kw_text:
-                    examples.append((cat_name, kw_text))
+                    examples.append((cat_name, kw_text, "关键词库", ""))
 
-        # 添加已确认的标注数据作为训练样本
+        # 仅采纳具备可训练资格的标注数据：
+        # - 人工独立确认的标注；
+        # - 关联到原咨询的可追溯修正样本；
+        # 待补证、未确认或原文为空（含把修正原因误当原文的历史残留）一律不进预测。
         for row in store.rows("label_tool"):
-            if row.get("status") == "已确认":
-                label = row.get("标注类别")
-                raw_text = row.get("原始文本")
-                if label and raw_text:
-                    examples.append((label, raw_text))
+            if not is_trainable_label(row):
+                continue
+            label = row.get("标注类别")
+            raw_text = str(row.get("原始文本", "")).strip()
+            if label and raw_text:
+                source = label_source(row)
+                ref = str(row.get("来源复核编号") or row.get("登记编号") or "")
+                examples.append((label, raw_text, source, ref))
 
-        # 添加 human_review 已确认的修正记录（反馈回流）
-        for row in store.rows("human_review"):
-            if row.get("status") == "已确认":
-                corrected = row.get("人工判定")
-                original_pred = row.get("原预测分类")
-                reason = row.get("修正原因", "")
-                if corrected and original_pred != corrected:
-                    examples.append((corrected, reason))
+        # 注意：人工复核的「修正原因」是交班用语等内部说明，只供复核回查，
+        # 不再直接进入训练样本；改判样本统一经标注工具以咨询原文回流。
+        pending_evidence = [
+            {
+                "来源复核编号": row.get("来源复核编号", ""),
+                "标注类别": row.get("标注类别", ""),
+                "状态": EVIDENCE_PENDING,
+            }
+            for row in store.rows("label_tool")
+            if row.get("status") == EVIDENCE_PENDING
+            or row.get("训练资格") == QUAL_PENDING_EVIDENCE
+        ]
 
         if not examples:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {
+                "预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                "参考样本来源": None, "参考样本编号": None, "待补证样本": pending_evidence,
+            }
 
         # TF-IDF 计算
-        documents = [_tokenize(sample) for _, sample in examples]
+        documents = [_tokenize(sample) for _label, sample, _src, _ref in examples]
         freq = Counter()
         for doc in documents:
             freq.update(doc)
@@ -132,18 +158,22 @@ class IntentPredictService(BaseModuleService):
         query_vec = _tfidf_vector(_tokenize(text), doc_count, freq)
         doc_vecs = [_tfidf_vector(doc, doc_count, freq) for doc in documents]
 
-        scores: dict[str, tuple[float, str]] = {}
-        for (label, sample), vec in zip(examples, doc_vecs):
+        # 每个类别保留最相近样本及其来源（关键词库/人工标注/复核回流）
+        scores: dict[str, tuple[float, str, str, str]] = {}
+        for (label, sample, source, ref), vec in zip(examples, doc_vecs):
             sim = _cosine_sim(query_vec, vec)
             if label not in scores or sim > scores[label][0]:
-                scores[label] = (sim, sample)
+                scores[label] = (sim, sample, source, ref)
 
         ranked = sorted(scores, key=lambda lbl: scores[lbl][0], reverse=True)
         if not ranked:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {
+                "预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                "参考样本来源": None, "参考样本编号": None, "待补证样本": pending_evidence,
+            }
 
         best_label = ranked[0]
-        best_score, best_sample = scores[best_label]
+        best_score, best_sample, best_source, best_ref = scores[best_label]
         runner_up_score = scores[ranked[1]][0] if len(ranked) > 1 else 0.0
 
         # 从阈值配置读取判断标准
@@ -158,6 +188,11 @@ class IntentPredictService(BaseModuleService):
             "需人工复核": not certain,
             "备选分类": ranked[1] if len(ranked) > 1 else None,
             "备选分数": round(runner_up_score, 4) if len(ranked) > 1 else 0.0,
+            # 核对重新预测到底采用了可追溯修正样本、独立人工标注还是关键词，
+            # 以及当前还有哪些改判在等补证。
+            "参考样本来源": best_source,
+            "参考样本编号": best_ref,
+            "待补证样本": pending_evidence,
         }
 
     def compute_model_stats(self) -> dict[str, Any]:

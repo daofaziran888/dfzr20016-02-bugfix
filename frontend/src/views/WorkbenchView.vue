@@ -167,8 +167,14 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  let remark: string | undefined
+  if (action === '补齐原咨询') {
+    const input = window.prompt('请输入原咨询的登记编号（如 INQU-0101）或咨询原文')
+    if (input === null) return
+    remark = input.trim()
+  }
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, remark)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {

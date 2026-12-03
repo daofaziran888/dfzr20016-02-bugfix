@@ -172,6 +172,21 @@ class InquiryWithPredict(BaseModel):
     负责人: str = "系统"
 
 
+class PredictInput(BaseModel):
+    text: str = Field(min_length=2, max_length=1500)
+
+
+@router_feature.post("/predict-intent")
+def predict_intent(item: PredictInput):
+    """对咨询文本执行意图预测，返回参考样本来源以便核对训练依据。
+
+    参考样本来源取值：关键词库 / 人工标注 / 复核回流；
+    同时返回当前仍在等补证的改判样本清单。
+    """
+    from app.services.intent_predict import IntentPredictService
+    return IntentPredictService().predict_intent(item.text)
+
+
 @router_feature.post("/inquiry-with-predict")
 def inquiry_with_predict(item: InquiryWithPredict):
     """一站式登记咨询并自动触发意图预测。"""
@@ -270,3 +285,21 @@ def agent_workload():
     from app.services.agent import AgentService
     svc = AgentService()
     return svc.get_agent_workload()
+
+
+@router_feature.get("/review-qualification/{review_id}")
+def review_qualification(review_id: int):
+    """主管在标注工具列表核对某条改判是否已取得可训练资格。"""
+    from app.services.label_tool import LabelToolService
+    return LabelToolService().review_training_qualification(review_id)
+
+
+@router_feature.post("/cleanup-legacy-labels")
+def cleanup_legacy_labels():
+    """清理把修正原因误当咨询原文的历史回流样本。
+
+    同文的人工独立标注受保护、仍可用于预测；能找回原咨询的就地改写为
+    可追溯修正样本；找不回的列为待补证，不拿备注顶替咨询原文。
+    """
+    from app.services.label_tool import LabelToolService
+    return LabelToolService().clean_legacy_review_samples()
